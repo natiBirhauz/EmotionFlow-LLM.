@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import os
 import re
@@ -1778,9 +1779,7 @@ def generate_api():
                 except (TypeError, ValueError):
                     emotions[emo] = 0.0
 
-    # Generate multiple variations if requested
-    results = []
-    for i in range(variations):
+    def _generate_one(i: int):
         if i > 0:
             varied_emotions = {}
             for emotion, value in emotions.items():
@@ -1788,23 +1787,29 @@ def generate_api():
                 varied_emotions[emotion] = max(0.0, min(1.0, value + variation))
         else:
             varied_emotions = emotions
-            
-        variation_creativity = creativity + (i * 0.05) if i > 0 else creativity
-        variation_creativity = min(1.0, variation_creativity)
-        
-        draft = generate_draft(prompt, mode, creativity=variation_creativity, emotions=varied_emotions, length=length, language=language)
-        if draft:
-            annotations = annotate_text_with_emotions(draft, language=language)
-            print(f"Generation {i} - Language: {language}, Draft length: {len(draft)}, Annotations: {annotations is not None}")
-            
-            results.append({
-                "draft": draft,
-                "emotions": varied_emotions,
-                "creativity": variation_creativity,
-                "annotations": annotations if annotations else []
-            })
-        else:
-            break
+
+        variation_creativity = min(1.0, creativity + (i * 0.05) if i > 0 else creativity)
+        draft = generate_draft(
+            prompt, mode, creativity=variation_creativity,
+            emotions=varied_emotions, length=length, language=language
+        )
+        if not draft:
+            return None
+        annotations = annotate_text_with_emotions(draft, language=language)
+        return {
+            "draft": draft,
+            "emotions": varied_emotions,
+            "creativity": variation_creativity,
+            "annotations": annotations if annotations else []
+        }
+
+    # Generate multiple variations in parallel to stay well within Vercel serverless timeout
+    if variations == 1:
+        one = _generate_one(0)
+        results = [one] if one else []
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=variations) as pool:
+            results = [r for r in pool.map(_generate_one, range(variations)) if r is not None]
     
     if not results:
         return jsonify({
