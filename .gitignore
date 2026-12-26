@@ -55,4 +55,8 @@ secrets/
 # Project specific
 *.png.backup
 readme.txt
+.venv/
+venv/
+.kiro/
 .env*
+!.env.example

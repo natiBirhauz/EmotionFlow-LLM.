@@ -3,7 +3,6 @@ import os
 import re
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 from flask import Flask, jsonify, request
 
@@ -80,16 +79,19 @@ def call_gemini(user_prompt: str, system_prompt: str = None, json_mode: bool = F
             "parts": [{"text": system_prompt}]
         }
 
-    for model in ("gemini-2.0-flash", "gemini-1.5-flash"):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+    for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         req = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": gemini_key,
+            },
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as response:
+            with urllib.request.urlopen(req, timeout=15) as response:
                 payload = json.loads(response.read().decode("utf-8"))
                 candidates = payload.get("candidates", [])
                 if candidates:
@@ -131,13 +133,15 @@ def call_groq(user_prompt: str, system_prompt: str = None, json_mode: bool = Fal
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {groq_key}",
+                "User-Agent": "EmotionFlow/2.0",
             },
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=25) as response:
+            with urllib.request.urlopen(req, timeout=15) as response:
                 payload = json.loads(response.read().decode("utf-8"))
-                msg = payload.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                choices = payload.get("choices") or []
+                msg = choices[0].get("message", {}).get("content", "").strip() if choices else ""
                 if msg:
                     return msg
         except Exception as e:
@@ -298,7 +302,13 @@ def analyze_emotions_local(text: str) -> dict:
     scores = {e: 0.05 for e in PLUTCHIK_EMOTIONS}
     total = 0.0
     for emotion, keywords in EMOTION_KEYWORDS.items():
-        count = sum(1 for kw in keywords if kw in text_lower)
+        count = 0
+        for kw in keywords:
+            if kw.isascii():
+                if re.search(r"\b" + re.escape(kw) + r"\b", text_lower):
+                    count += 1
+            elif kw in text_lower:
+                count += 1
         scores[emotion] += count * 0.35
         total += scores[emotion]
     if total > 0:
@@ -409,38 +419,42 @@ def analyze_text_emotions(text: str) -> dict:
     return analyze_emotions_local(text)
 
 
+def _strip_code_fences(raw: str) -> str:
+    cleaned = raw.strip()
+    m = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", cleaned, re.IGNORECASE)
+    return m.group(1).strip() if m else cleaned
+
+
 def annotate_text_with_emotions(text: str, language: str = "english") -> list:
     """Annotate text with emotions using free LLM with local fallback."""
     if language == "hebrew":
         system_prompt = (
             "You are an emotion expert. Analyze Hebrew text and label each sentence with one emotion: "
-            "joy, sadness, anger, fear, trust, disgust, surprise, or anticipation. Return ONLY a valid JSON array."
+            "joy, sadness, anger, fear, trust, disgust, surprise, or anticipation. "
+            'Return ONLY a valid JSON object with an "annotations" array.'
         )
-        user_prompt = f'Label each sentence in this Hebrew text with its emotion:\n\n{text}\n\nReturn JSON: [{{"text": "משפט", "emotion": "joy"}}, ...]'
+        user_prompt = f'Label each sentence in this Hebrew text with its emotion:\n\n{text}\n\nReturn JSON: {{"annotations": [{{"text": "משפט", "emotion": "joy"}}]}}'
     else:
         system_prompt = (
             "You are an emotion expert. Analyze English text and label each sentence with one emotion: "
-            "joy, sadness, anger, fear, trust, disgust, surprise, or anticipation. Return ONLY a valid JSON array."
+            "joy, sadness, anger, fear, trust, disgust, surprise, or anticipation. "
+            'Return ONLY a valid JSON object with an "annotations" array.'
         )
-        user_prompt = f'Label each sentence with its emotion:\n\n{text}\n\nReturn JSON: [{{"text": "sentence", "emotion": "joy"}}, ...]'
+        user_prompt = f'Label each sentence with its emotion:\n\n{text}\n\nReturn JSON: {{"annotations": [{{"text": "sentence", "emotion": "joy"}}]}}'
 
     raw = call_free_llm(user_prompt, system_prompt=system_prompt, json_mode=True, temperature=0.2, max_tokens=1000)
     if raw:
         try:
-            cleaned = raw.strip()
-            if cleaned.startswith("```"):
-                cleaned = cleaned.split("```")[1]
-                if cleaned.startswith("json"):
-                    cleaned = cleaned[4:].strip()
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, list) and len(parsed) > 0:
+            parsed = json.loads(_strip_code_fences(raw))
+            items = parsed.get("annotations", []) if isinstance(parsed, dict) else parsed
+            if isinstance(items, list) and len(items) > 0:
                 valid_annotations = []
-                for item in parsed:
+                for item in items:
                     if isinstance(item, dict) and "text" in item and "emotion" in item:
-                        emo = item["emotion"].lower()
+                        emo = str(item["emotion"]).lower()
                         if emo not in PLUTCHIK_EMOTIONS:
                             emo = "joy"
-                        valid_annotations.append({"text": item["text"], "emotion": emo})
+                        valid_annotations.append({"text": str(item["text"]), "emotion": emo})
                 if valid_annotations:
                     return valid_annotations
         except Exception as e:
@@ -1322,8 +1336,10 @@ def index():
                 if (!wheelVisible) return;
                 
                 const rect = canvas.getBoundingClientRect();
-                const x = e.clientX - rect.left - canvas.width / 2;
-                const y = e.clientY - rect.top - canvas.height / 2;
+                const scaleX = canvas.width / (rect.width || canvas.width);
+                const scaleY = canvas.height / (rect.height || canvas.height);
+                const x = (e.clientX - rect.left) * scaleX - canvas.width / 2;
+                const y = (e.clientY - rect.top) * scaleY - canvas.height / 2;
                 const angle = Math.atan2(y, x) + Math.PI / 2;
                 const normalizedAngle = (angle + Math.PI * 2) % (Math.PI * 2);
                 const distance = Math.sqrt(x * x + y * y);
@@ -1343,12 +1359,19 @@ def index():
             });
         });
         
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         // Apply emotion annotations from API with fallback
         function applyEmotionColors(annotations, originalText) {
             if (!annotations || annotations.length === 0) {
-                // Fallback: return original text without coloring
-                console.log('No annotations, using original text');
-                return originalText || '';
+                return escapeHtml(originalText || '');
             }
             
             const emotionColors = {
@@ -1362,13 +1385,11 @@ def index():
                 anticipation: '#ec4899'
             };
             
-            console.log('Applying colors to annotations:', annotations.length, 'items');
-            
-            // Join with space and preserve line breaks
+            // Join with space and preserve line breaks safely
             return annotations.map(item => {
                 const color = emotionColors[item.emotion] || '#cbd5e1';
-                const text = item.text || '';
-                return '<span style="color: ' + color + '; font-weight: 600;">' + text + '</span>';
+                const safeText = escapeHtml(item.text || '');
+                return '<span style="color: ' + color + '; font-weight: 600;">' + safeText + '</span>';
             }).join(' ');
         }
         
@@ -1719,34 +1740,51 @@ def index():
     return html, 200, {"Content-Type": "text/html; charset=utf-8"}
 
 
-@app.route("/api/generate", methods=["POST", "GET"])
+@app.route("/api/generate", methods=["POST"])
 def generate_api():
     payload = request.get_json(silent=True) or {}
-    if request.method == "GET":
-        payload = request.args.to_dict()
 
-    prompt = payload.get("prompt", "") or "A fresh idea for tomorrow"
-    mode = payload.get("mode", "story")
-    creativity = float(payload.get("creativity", 0.7) or 0.7)
-    length = int(payload.get("length", 3) or 3)
-    variations = int(payload.get("variations", 1) or 1)
-    language = payload.get("language", "english")
+    prompt = str(payload.get("prompt", "") or "A fresh idea for tomorrow").strip()[:2000]
+    mode = str(payload.get("mode", "story"))
+    if mode not in ("story", "email", "pitch", "social"):
+        mode = "story"
+    try:
+        creativity = max(0.0, min(1.0, float(payload.get("creativity", 0.7))))
+    except (TypeError, ValueError):
+        creativity = 0.7
+    try:
+        length = max(2, min(5, int(payload.get("length", 3))))
+    except (TypeError, ValueError):
+        length = 3
+    try:
+        variations = max(1, min(4, int(payload.get("variations", 1))))
+    except (TypeError, ValueError):
+        variations = 1
+    language = "hebrew" if payload.get("language") == "hebrew" else "english"
     
     # Get emotions from payload
-    emotions = payload.get("emotions", {})
-    if isinstance(emotions, str):
+    raw_emotions = payload.get("emotions", {})
+    if isinstance(raw_emotions, str):
         try:
-            emotions = json.loads(emotions)
+            raw_emotions = json.loads(raw_emotions)
         except Exception:
-            emotions = {}
+            raw_emotions = {}
+    emotions = {}
+    if isinstance(raw_emotions, dict):
+        for emo in PLUTCHIK_EMOTIONS:
+            if emo in raw_emotions:
+                try:
+                    emotions[emo] = max(0.0, min(1.0, float(raw_emotions[emo])))
+                except (TypeError, ValueError):
+                    emotions[emo] = 0.0
 
     # Generate multiple variations if requested
     results = []
-    for i in range(min(variations, 4)):  # Max 4 variations
+    for i in range(variations):
         if i > 0:
             varied_emotions = {}
             for emotion, value in emotions.items():
-                variation = (hash(f"{prompt}{i}") % 11 - 5) / 100
+                variation = (hash(f"{prompt}:{emotion}:{i}") % 11 - 5) / 100
                 varied_emotions[emotion] = max(0.0, min(1.0, value + variation))
         else:
             varied_emotions = emotions
@@ -1782,8 +1820,8 @@ def analyze_api():
     """Analyze text for emotional content and provide annotations."""
     payload = request.get_json(silent=True) or {}
     
-    text = payload.get("text", "").strip()
-    language = payload.get("language", "english")
+    text = str(payload.get("text", "")).strip()[:5000]
+    language = "hebrew" if payload.get("language") == "hebrew" else "english"
     
     if not text:
         return jsonify({
@@ -1810,4 +1848,4 @@ def health():
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.getenv("FLASK_DEBUG", "false").lower() == "true")
